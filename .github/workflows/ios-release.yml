@@ -1,0 +1,135 @@
+name: Release Fourcloud for iOS
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      fallback:
+        description: Use an Intel Mac with Xcode 26.3
+        type: boolean
+        default: false
+      build_target:
+        description: Build output
+        type: choice
+        options: [automatic, unsigned-device]
+        default: automatic
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.fallback && 'macos-15-intel' || 'macos-26' }}
+    outputs:
+      signed: ${{ steps.config.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Xcode
+        run: |
+          if [[ "$RUNNER_ARCH" == "X64" ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+          fi
+          xcodebuild -version
+          test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 26
+          command -v xcodegen || brew install xcodegen
+          cd ios
+          xcodegen generate
+      - name: Select signing mode
+        id: config
+        env:
+          BUILD_TARGET: ${{ inputs.build_target }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          version="$(awk '/MARKETING_VERSION:/ { gsub(/"/, "", $2); print $2; exit }' ios/project.yml)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$BUILD_TARGET" == unsigned-device ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Building an iPhone IPA for manual signing." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$APPLE_CERTIFICATE_BASE64" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_PROVISIONING_PROFILE_BASE64" && -n "$APPLE_TEAM_ID" ]]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets are incomplete. Building for iPhone Simulator only." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build for iPhone Simulator
+        if: steps.config.outputs.signed != 'true' && inputs.build_target != 'unsigned-device'
+        working-directory: ios
+        env:
+          APP_VERSION: ${{ steps.config.outputs.version }}
+        run: |
+          xcodebuild build -project Fourcloud.xcodeproj -scheme Fourcloud -configuration Release \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/fourcloud" \
+            MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO
+          ditto -c -k --keepParent "$RUNNER_TEMP/fourcloud/Build/Products/Release-iphonesimulator/Fourcloud.app" "$RUNNER_TEMP/Fourcloud-Simulator.zip"
+      - uses: actions/upload-artifact@v4
+        if: steps.config.outputs.signed != 'true' && inputs.build_target != 'unsigned-device'
+        with:
+          name: Fourcloud-iPhone-Simulator
+          path: ${{ runner.temp }}/Fourcloud-Simulator.zip
+          if-no-files-found: error
+      - name: Build iPhone IPA for manual signing
+        if: inputs.build_target == 'unsigned-device'
+        working-directory: ios
+        env:
+          APP_VERSION: ${{ steps.config.outputs.version }}
+        run: |
+          xcodebuild build -project Fourcloud.xcodeproj -scheme Fourcloud -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/fourcloud" \
+            MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO
+          app="$RUNNER_TEMP/fourcloud/Build/Products/Release-iphoneos/Fourcloud.app"
+          xcrun vtool -show-build "$app/Fourcloud" | grep -Eq 'platform[[:space:]]+IOS[[:space:]]*$'
+          mkdir -p "$RUNNER_TEMP/Payload"
+          ditto "$app" "$RUNNER_TEMP/Payload/Fourcloud.app"
+          ditto -c -k --keepParent "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/Fourcloud-Unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        if: inputs.build_target == 'unsigned-device'
+        with:
+          name: Fourcloud-iPhone-Unsigned-IPA
+          path: ${{ runner.temp }}/Fourcloud-Unsigned.ipa
+          if-no-files-found: error
+      - name: Archive and export signed IPA
+        if: steps.config.outputs.signed == 'true'
+        working-directory: ios
+        env:
+          APP_VERSION: ${{ steps.config.outputs.version }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ENABLE_UNIVERSAL_LINKS: ${{ vars.FOURCLOUD_ENABLE_UNIVERSAL_LINKS }}
+        run: bash scripts/export-ipa.sh
+      - uses: actions/upload-artifact@v4
+        if: steps.config.outputs.signed == 'true'
+        with:
+          name: Fourcloud-App-Store-IPA
+          path: ${{ runner.temp }}/export/*.ipa
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.signed == 'true' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Fourcloud-App-Store-IPA
+          path: ipa
+      - name: Attach signed IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ipa/*.ipa --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ipa/*.ipa --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi

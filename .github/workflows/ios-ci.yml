@@ -1,0 +1,70 @@
+name: Check Fourcloud iOS
+on:
+  pull_request:
+    paths: ['ios/**', '.github/workflows/ios-ci.yml']
+  push:
+    branches: [main, master]
+    paths: ['ios/**', '.github/workflows/ios-ci.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: ${{ matrix.layout == 'compact' && 'macos-15-intel' || 'macos-26' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [compact, large]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Xcode and validate iOS configuration
+        run: |
+          if [[ "$RUNNER_ARCH" == "X64" ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+          fi
+          xcodebuild -version
+          test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 26
+          command -v xcodegen || brew install xcodegen
+          plutil -lint ios/Fourcloud/Info.plist ios/Fourcloud/PrivacyInfo.xcprivacy ios/Fourcloud/ru.lproj/Localizable.strings
+          cd ios
+          xcodegen generate
+          xcodebuild -list -project Fourcloud.xcodeproj
+      - name: Build and test on iPhone Simulator
+        working-directory: ios
+        env:
+          SIMULATOR_LAYOUT: ${{ matrix.layout }}
+        run: |
+          device="$(xcrun simctl list devices available -j | python3 -c '
+          import json, os, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          phones = next([d for d in devices if d["name"].startswith("iPhone")] for _, devices in sorted(runtimes.items(), reverse=True) if any(d["name"].startswith("iPhone") for d in devices))
+          layout = os.environ["SIMULATOR_LAYOUT"]
+          preferred = ["iPhone 17e", "iPhone 17"] if layout == "compact" else ["iPhone 17 Pro Max", "iPhone 16 Pro Max"]
+          selected = next((phone for name in preferred for phone in phones if phone["name"] == name), None)
+          if selected is None:
+              selected = next(phone for phone in phones if ("Max" in phone["name"]) == (layout == "large"))
+          print(selected["name"], file=sys.stderr)
+          print(selected["udid"])
+          ')"
+          xcodebuild test -project Fourcloud.xcodeproj -scheme Fourcloud -destination "id=$device" \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/Fourcloud.xcresult" \
+            -derivedDataPath "$RUNNER_TEMP/fourcloud" CODE_SIGNING_ALLOWED=NO
+      - name: Package simulator build
+        run: ditto -c -k --keepParent "$RUNNER_TEMP/fourcloud/Build/Products/Debug-iphonesimulator/Fourcloud.app" "$RUNNER_TEMP/Fourcloud-Simulator.zip"
+      - name: Export simulator screenshots
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/Fourcloud.xcresult" ]; then
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/Fourcloud.xcresult" --output-path "$RUNNER_TEMP/Fourcloud-Screenshots"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Fourcloud-iOS-validation-${{ matrix.layout }}
+          path: |
+            ${{ runner.temp }}/Fourcloud.xcresult
+            ${{ runner.temp }}/Fourcloud-Simulator.zip
+            ${{ runner.temp }}/Fourcloud-Screenshots
+          if-no-files-found: warn
